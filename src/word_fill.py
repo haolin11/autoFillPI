@@ -8,10 +8,12 @@ COLON_CHARS = {':', '：'}
 PLACEHOLDER_CHARS = ['_', '—', '–', '－', '＿']
 WD_INFORMATION_WITHIN_TABLE = 12  # Range.Information(wdWithInTable)
 
-# 某些字段可能在文档中出现多次（如邮政编码），需要全部填写而不是仅首次
+# 某些字段可能在“段落文本”中出现多次（如邮政编码），需要全部填写。
+# 注意：在表格模式下我们不使用这个集合，表格只填写一次以确保幂等。
 MULTI_FILL_CANONS = {'邮编'}
-# 对于这些字段，禁止在“含标签的同一单元格”内填写，只在其它目标单元格填写
-AVOID_SAME_CELL_CANONS = {'邮编'}
+# 表格模式下，禁止在“含标签的同一单元格”内填写；改为写入其他目标单元格。
+# 为避免混入同单元格写入，这里对所有规范字段禁用。
+AVOID_SAME_CELL_CANONS = set(CANONICAL_SYNONYMS.keys())
 
 
 def _normalize_for_compare(text: str) -> str:
@@ -370,80 +372,8 @@ def _fill_tables(doc, data: Dict[str, str], used_canons: Set[str]) -> int:
                         used_canons.add(canon_norm)
                     continue
 
-            # 单列表格“同单元格 标签:____”
-            wrote_single = False
-            # 如果该字段要求避免在同单元格填写，则直接跳过此兜底逻辑，
-            # 由复杂表格流程负责寻找目标单元格。
-            if canon_norm not in AVOID_SAME_CELL_CANONS:
-                for r in range(1, rows + 1):
-                    for c in range(1, cols + 1):
-                        try:
-                            cell_r = tbl.Cell(r, c).Range
-                            text = _cell_text_without_eoc(cell_r.Text)
-                        except Exception:
-                            continue
-                        if not text:
-                            continue
-                        for label in candidate_labels:
-                            idx, end_idx = _find_label_token_span(text, label)
-                            if idx == -1:
-                                continue
-                            start_char_index = _compute_fill_span_after_label(text, end_idx)
-                            start = cell_r.Start + start_char_index
-                            end = cell_r.End - 1
-                            fill_range = cell_r.Duplicate
-                            if end <= start:
-                                existing_norm = _normalize_for_compare(text)
-                                if desired_norm in existing_norm:
-                                    wrote_single = True
-                                    if canon_norm not in MULTI_FILL_CANONS:
-                                        break
-                                try:
-                                    tail = cell_r.Duplicate
-                                    tail.SetRange(Start=end, End=end)
-                                    # 避免重复运行叠加空格
-                                    try:
-                                        next_ch_rng = cell_r.Duplicate
-                                        next_ch_rng.SetRange(Start=end, End=min(end + 1, cell_r.End))
-                                        next_ch = next_ch_rng.Text
-                                    except Exception:
-                                        next_ch = ''
-                                    prefix = '' if (not next_ch or next_ch in WHITESPACE_CHARS or next_ch in COLON_CHARS) else ' '
-                                    tail.Text = prefix + str(value)
-                                    count += 1
-                                    wrote_single = True
-                                except Exception:
-                                    pass
-                                if canon_norm not in MULTI_FILL_CANONS:
-                                    break
-                            else:
-                                fill_range.SetRange(Start=start, End=end)
-                                existing = (fill_range.Text or '')
-                                ex_norm = _normalize_for_compare(existing)
-                                if ex_norm == desired_norm:
-                                    wrote_single = True
-                                    if canon_norm not in MULTI_FILL_CANONS:
-                                        break
-                                try:
-                                    # 若起始已有空白/冒号则不再加空格
-                                    try:
-                                        start_ch_rng = cell_r.Duplicate
-                                        start_ch_rng.SetRange(Start=start, End=min(start + 1, cell_r.End))
-                                        start_ch = start_ch_rng.Text
-                                    except Exception:
-                                        start_ch = ''
-                                    prefix = '' if (start_ch in WHITESPACE_CHARS or start_ch in COLON_CHARS) else ' '
-                                    fill_range.Text = prefix + str(value)
-                                    count += 1
-                                    wrote_single = True
-                                except Exception:
-                                    pass
-                                if canon_norm not in MULTI_FILL_CANONS:
-                                    break
-                if wrote_single and canon_norm not in MULTI_FILL_CANONS:
-                    break
-            if wrote_single and canon_norm not in MULTI_FILL_CANONS:
-                used_canons.add(canon_norm)
+            # 按你的要求：禁用“同单元格写入”兜底逻辑，完全交由复杂表格流程处理
+            # 这样表格内只会把值写到其他单元格中，并且只写一次。
 
     return count
 
@@ -593,12 +523,14 @@ def _fill_complex_tables(doc, data: Dict[str, str], used_canons: Set[str]) -> in
 
     for canon_key, value in data.items():
         canon_norm = resolve_canonical(canon_key) or canon_key
-        if canon_norm in used_canons and canon_norm not in MULTI_FILL_CANONS:
+        # 表格模式：每个字段只写一次
+        if canon_norm in used_canons:
             continue
         candidate_labels = _labels_for_canon(canon_norm)
         desired_norm = _normalize_for_compare(value)
 
-        fill_all = canon_norm in MULTI_FILL_CANONS
+        # 表格模式不允许多处填写
+        fill_all = False
         filled_this_key = False
         for t_index in range(1, table_count + 1):
             try:
@@ -632,9 +564,9 @@ def _fill_complex_tables(doc, data: Dict[str, str], used_canons: Set[str]) -> in
                     if not matched_here:
                         continue
 
-                    # 为防误填：对“邮编”禁用全表扫描，仅在右侧或本列向下寻找
+                    # 为防误填：对需避免同单元格填写的字段禁用全表扫描，仅在右侧或本列向下寻找
                     target_rng = _find_nearest_target_cell(
-                        tbl, r, c, allow_full_scan=(canon_norm not in AVOID_SAME_CELL_CANONS)
+                        tbl, r, c, allow_full_scan=False
                     )
                     if target_rng is None:
                         continue
@@ -656,7 +588,7 @@ def _fill_complex_tables(doc, data: Dict[str, str], used_canons: Set[str]) -> in
                     except Exception:
                         continue
 
-            if filled_this_key and not fill_all:
+            if filled_this_key:
                 used_canons.add(canon_norm)
                 break
 

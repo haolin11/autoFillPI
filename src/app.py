@@ -20,6 +20,13 @@ def cmd_seed_demo(_):
     print(Fore.GREEN + '已写入演示数据.' + Style.RESET_ALL)
 
 
+# def cmd_seed_phd(_):
+#     db = InfoDB()
+#     db.init_schema()
+#     db.seed_phd_form_demo()
+#     print(Fore.GREEN + '已写入博士登记表伪数据.' + Style.RESET_ALL)
+
+
 def cmd_show_db(_):
     db = InfoDB()
     items = db.load_all()
